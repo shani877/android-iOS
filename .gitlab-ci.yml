@@ -1,0 +1,156 @@
+stages:
+  - build_ios
+  - build_android
+  - upload
+
+variables:
+  LANG: en_US.UTF-8
+  LC_ALL: en_US.UTF-8
+  NODE_ENV: production
+
+# ---------------- NODE SETUP ----------------
+.node_setup: &node_setup
+  - rm -rf node_modules
+  - yarn install --frozen-lockfile
+
+# ---------------- RBENV SETUP ----------------
+.rbenv_setup: &rbenv_setup
+  - export RBENV_ROOT="$HOME/.rbenv"
+  - export PATH="/usr/local/bin:$RBENV_ROOT/bin:$RBENV_ROOT/shims:$PATH"
+  - rbenv global ${RUBY_VERSION}
+  - ruby -v
+
+# =====================================================
+# iOS BUILD 
+# =====================================================
+build_ios:
+  stage: build_ios
+  before_script:
+    - *node_setup
+    - export RUBY_VERSION=${RUBY_VERSION_IOS}
+    - *rbenv_setup
+    - export PATH="$HOME/.local/share/gem/ruby/${RUBY_VERSION_IOS%.*}.0/bin:$PATH"
+
+  script:
+    - cd ios
+    - pod install --repo-update
+    - xcodebuild -runFirstLaunch || true
+    - |
+      set -o pipefail
+      xcodebuild \
+        -workspace ${IOS_WORKSPACE} \
+        -scheme ${IOS_SCHEME} \
+        -configuration Release \
+        -destination 'generic/platform=iOS' \
+        clean build | xcpretty --no-color
+
+  artifacts:
+    paths:
+      - ios/build/
+    expire_in: 1 day
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(dev|staging|master)$/'
+
+# =====================================================
+# ANDROID BUILD 
+# =====================================================
+build_android:
+  stage: build_android
+  when: always
+
+  before_script:
+    - *node_setup
+    - export RUBY_VERSION=${RUBY_VERSION_ANDROID}
+    - *rbenv_setup
+    - export PATH="$HOME/.local/share/gem/ruby/${RUBY_VERSION_ANDROID%.*}.0/bin:$PATH"
+
+    - export ANDROID_HOME="$HOME/Library/Android/sdk"
+    - export ANDROID_SDK_ROOT="$ANDROID_HOME"
+    - mkdir -p "$ANDROID_HOME"
+
+    - export JAVA_HOME=$(/usr/libexec/java_home -v 17)
+    - export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+
+    - |
+      if ! command -v sdkmanager >/dev/null 2>&1; then
+        mkdir -p "$ANDROID_HOME/cmdline-tools"
+        curl -s https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip -o /tmp/tools.zip
+        unzip -q /tmp/tools.zip -d "$ANDROID_HOME/cmdline-tools"
+        mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+      fi
+
+    - yes | sdkmanager --licenses || true
+    - sdkmanager "${ANDROID_PLATFORM}" "${ANDROID_BUILD_TOOLS}"
+
+  script:
+    - echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+    - echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+
+    - |
+      cat <<EOF >> android/gradle.properties
+      RELEASE_STORE_FILE=release.keystore
+      RELEASE_STORE_PASSWORD=$RELEASE_KEYSTORE_PASSWORD
+      RELEASE_KEY_ALIAS=$RELEASE_KEY_ALIAS
+      RELEASE_KEY_PASSWORD=$RELEASE_KEY_PASSWORD
+      EOF
+
+    - mkdir -p android/fastlane
+    - cp "$GOOGLE_PLAY_SERVICE_ACCOUNT" android/fastlane/google_play_service_account.json
+
+    - cd android
+    - fastlane increment_version_code
+    - ./gradlew clean
+    - ./gradlew bundleRelease assembleRelease --parallel
+
+  artifacts:
+    paths:
+      - android/app/build/outputs/bundle/release/app-release.aab
+      - android/app/build/outputs/apk/release/app-release.apk
+    expire_in: 1 day
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(dev|staging|master)$/'
+
+# =====================================================
+# UPLOAD TESTFLIGHT
+# =====================================================
+upload_ios:
+  stage: upload
+  needs: [build_ios]
+
+  before_script:
+    - *node_setup
+    - export RUBY_VERSION=${RUBY_VERSION_IOS}
+    - *rbenv_setup
+    - export PATH="$HOME/.local/share/gem/ruby/${RUBY_VERSION_IOS%.*}.0/bin:$PATH"
+
+  script:
+    - cd ios
+    - pod install --repo-update
+    - fastlane beta
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(dev|staging|master)$/'
+
+# =====================================================
+# UPLOAD PLAY STORE
+# =====================================================
+upload_android:
+  stage: upload
+  needs:
+    - job: build_android
+      artifacts: true
+
+  before_script:
+    - export RUBY_VERSION=${RUBY_VERSION_ANDROID}
+    - *rbenv_setup
+    - export PATH="$HOME/.local/share/gem/ruby/${RUBY_VERSION_ANDROID%.*}.0/bin:$PATH"
+
+  script:
+    - cd android
+    - fastlane upload
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^(dev|staging|master)$/'
+  
